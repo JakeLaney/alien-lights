@@ -1,0 +1,791 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Control the Alienware AW-ELC chassis lighting controller."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import os
+import shutil
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+VENDOR_ID = 0x187C
+PRODUCT_ID = 0x0550
+VERSION = "0.1.0"
+REPORT_SIZE = 33
+MAX_ZONES_PER_PACKET = REPORT_SIZE - 5
+TRANSFER_TIMEOUT_MS = 3_000
+PYTHON = "/usr/bin/python3"
+
+COMMAND_USER_ANIMATION = 0x21
+COMMAND_SELECT_ZONES = 0x23
+COMMAND_ADD_ACTION = 0x24
+COMMAND_DIM = 0x26
+USER_ANIMATION_NEW = 0x0001
+USER_ANIMATION_FINISH_PLAY = 0x0003
+VOLATILE_ANIMATION_SLOT = 0xFFFF
+
+MODE_COLOR = 0x00
+MODE_PULSE = 0x01
+MODE_MORPH = 0x02
+
+NAMED_COLORS = {
+    "red": 0xFF1838,
+    "orange": 0xFF6500,
+    "gold": 0xFFC145,
+    "green": 0x00FF66,
+    "matrix": 0x00FF41,
+    "teal": 0x00E5C4,
+    "cyan": 0x00D9FF,
+    "blue": 0x246BFD,
+    "violet": 0x7C3AED,
+    "purple": 0xA020F0,
+    "magenta": 0xFF2BD6,
+    "pink": 0xFF4FA3,
+    "white": 0xFFFFFF,
+    "warm-white": 0xFFD7A0,
+}
+
+SPECTRUM_COLORS = (
+    0xFF0000,
+    0xFF7A00,
+    0xFFFF00,
+    0x00D95F,
+    0x00BFFF,
+    0x245BFF,
+    0x8A2BE2,
+)
+
+SPEEDS = {
+    "slow": (3_500, 100),
+    "medium": (1_800, 175),
+    "fast": (800, 250),
+}
+
+SHORTCUT_COMMANDS = {
+    "lights-off": ("off",),
+    "lights-on": ("on",),
+    "lights-dim": ("dim",),
+    "lights-status": ("status",),
+    "lights-color": ("color",),
+    "lights-effect": ("effect",),
+    "lights-preset": ("preset",),
+    "lights-presets": ("presets",),
+    "lights-colors": ("colors",),
+}
+
+
+@dataclass(frozen=True)
+class Action:
+    mode: int
+    duration: int
+    tempo: int
+    color: int
+
+
+@dataclass(frozen=True)
+class Preset:
+    description: str
+    style: str
+    colors: tuple[int, ...]
+    duration: int
+    phases: int
+    brightness: int
+
+
+PRESETS = {
+    "aurora": Preset(
+        "slow staggered teal, electric blue, and violet morph",
+        "morph",
+        (0x00F5D4, 0x0077FF, 0x7B2CFF),
+        3_200,
+        3,
+        50,
+    ),
+    "synthwave": Preset(
+        "neon magenta, purple, and cyan chase",
+        "morph",
+        (0xFF2BD6, 0x6C2BFF, 0x00D9FF),
+        2_200,
+        3,
+        55,
+    ),
+    "rainbow": Preset(
+        "phased full-spectrum wave",
+        "morph",
+        SPECTRUM_COLORS,
+        1_000,
+        4,
+        55,
+    ),
+    "ember": Preset(
+        "slow red, orange, and amber fire glow",
+        "morph",
+        (0xFF1600, 0xFF5A00, 0xFFB000),
+        2_800,
+        2,
+        35,
+    ),
+    "ice": Preset(
+        "cool white, cyan, and deep blue drift",
+        "morph",
+        (0xE8FFFF, 0x00D9FF, 0x245BFF),
+        3_500,
+        3,
+        40,
+    ),
+    "matrix": Preset(
+        "staggered phosphor-green breathing",
+        "breathe",
+        (0x00FF41,),
+        2_400,
+        2,
+        30,
+    ),
+    "heartbeat": Preset(
+        "low red pulse",
+        "pulse",
+        (0xFF0018,),
+        1_000,
+        1,
+        25,
+    ),
+    "gold": Preset(
+        "warm static amber",
+        "static",
+        (0xFFC145,),
+        1,
+        1,
+        30,
+    ),
+    "stealth": Preset(
+        "very dim static red",
+        "static",
+        (0xFF0800,),
+        1,
+        1,
+        7,
+    ),
+}
+
+
+class AlienLightsError(RuntimeError):
+    """Base error for controller failures."""
+
+
+class ControllerAccessError(AlienLightsError):
+    """Raised when the USB controller exists but is not accessible."""
+
+
+def color_value(value: str) -> int:
+    """Parse a friendly color name or a six-digit RGB value."""
+    normalized = value.strip().lower()
+    if normalized in NAMED_COLORS:
+        return NAMED_COLORS[normalized]
+    if normalized.startswith("#"):
+        normalized = normalized[1:]
+    elif normalized.startswith("0x"):
+        normalized = normalized[2:]
+    if len(normalized) != 6:
+        raise argparse.ArgumentTypeError(
+            f"unknown color {value!r}; use a named color or RRGGBB"
+        )
+    try:
+        return int(normalized, 16)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            f"unknown color {value!r}; use a named color or RRGGBB"
+        ) from error
+
+
+def format_color(color: int) -> str:
+    return f"#{color:06x}"
+
+
+def rotate(values: tuple[int, ...], amount: int) -> tuple[int, ...]:
+    amount %= len(values)
+    return values[amount:] + values[:amount]
+
+
+def actions_for_style(
+    style: str,
+    colors: tuple[int, ...],
+    duration: int,
+    tempo: int = 64,
+) -> tuple[Action, ...]:
+    if style == "static":
+        return (Action(MODE_COLOR, 1, 2, colors[0]),)
+    if style == "pulse":
+        return (Action(MODE_PULSE, duration, tempo, colors[0]),)
+    if style == "breathe":
+        return (
+            Action(MODE_MORPH, duration, 64, colors[0]),
+            Action(MODE_MORPH, duration, 64, 0x000000),
+        )
+    if style == "morph":
+        return tuple(Action(MODE_MORPH, duration, 64, color) for color in colors)
+    raise AlienLightsError(f"unsupported animation style: {style}")
+
+
+def phased_actions(
+    style: str,
+    colors: tuple[int, ...],
+    duration: int,
+    phases: int,
+    tempo: int = 64,
+) -> tuple[tuple[Action, ...], ...]:
+    """Build phase-shifted sequences for a subtle spatial chase effect."""
+    if phases < 1:
+        raise AlienLightsError("animation must have at least one phase")
+    if style in {"static", "pulse"}:
+        phases = 1
+
+    sequences = []
+    for phase in range(phases):
+        if style == "breathe":
+            base_actions = actions_for_style(style, colors, duration, tempo)
+            offset = round(phase * len(base_actions) / phases) % len(base_actions)
+            sequences.append(base_actions[offset:] + base_actions[:offset])
+            continue
+        else:
+            offset = round(phase * len(colors) / phases)
+            sequence_colors = rotate(colors, offset)
+        sequences.append(actions_for_style(style, sequence_colors, duration, tempo))
+    return tuple(sequences)
+
+
+def preset_actions(preset: Preset) -> tuple[tuple[Action, ...], ...]:
+    return phased_actions(
+        preset.style,
+        preset.colors,
+        preset.duration,
+        preset.phases,
+    )
+
+
+def device_is_present() -> bool:
+    """Check sysfs without requiring access to the USB device node."""
+    for vendor_path in Path("/sys/bus/usb/devices").glob("*/idVendor"):
+        try:
+            product_path = vendor_path.with_name("idProduct")
+            vendor = int(vendor_path.read_text().strip(), 16)
+            product = int(product_path.read_text().strip(), 16)
+        except (OSError, ValueError):
+            continue
+        if vendor == VENDOR_ID and product == PRODUCT_ID:
+            return True
+    return False
+
+
+class AlienFXController:
+    """Minimal libusb client for the safe report and dim commands."""
+
+    def __init__(self) -> None:
+        self.lib = ctypes.CDLL("libusb-1.0.so.0")
+        self.context = ctypes.c_void_p()
+        self.handle = ctypes.c_void_p()
+        self.claimed = False
+        self.detached = False
+        self._configure_signatures()
+
+    def _configure_signatures(self) -> None:
+        byte_pointer = ctypes.POINTER(ctypes.c_ubyte)
+
+        self.lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        self.lib.libusb_init.restype = ctypes.c_int
+        self.lib.libusb_exit.argtypes = [ctypes.c_void_p]
+        self.lib.libusb_open_device_with_vid_pid.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint16,
+            ctypes.c_uint16,
+        ]
+        self.lib.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
+        self.lib.libusb_close.argtypes = [ctypes.c_void_p]
+        self.lib.libusb_kernel_driver_active.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.libusb_kernel_driver_active.restype = ctypes.c_int
+        self.lib.libusb_detach_kernel_driver.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.libusb_detach_kernel_driver.restype = ctypes.c_int
+        self.lib.libusb_attach_kernel_driver.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.libusb_attach_kernel_driver.restype = ctypes.c_int
+        self.lib.libusb_claim_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.libusb_claim_interface.restype = ctypes.c_int
+        self.lib.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.libusb_release_interface.restype = ctypes.c_int
+        self.lib.libusb_control_transfer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_uint16,
+            ctypes.c_uint16,
+            byte_pointer,
+            ctypes.c_uint16,
+            ctypes.c_uint,
+        ]
+        self.lib.libusb_control_transfer.restype = ctypes.c_int
+        self.lib.libusb_error_name.argtypes = [ctypes.c_int]
+        self.lib.libusb_error_name.restype = ctypes.c_char_p
+
+    def _error_name(self, code: int) -> str:
+        name = self.lib.libusb_error_name(code)
+        return name.decode("ascii", errors="replace") if name else f"error {code}"
+
+    def _raise_libusb(self, operation: str, code: int) -> None:
+        message = f"{operation}: {self._error_name(code)}"
+        if code == -3:  # LIBUSB_ERROR_ACCESS
+            raise ControllerAccessError(message)
+        raise AlienLightsError(message)
+
+    def __enter__(self) -> AlienFXController:
+        result = self.lib.libusb_init(ctypes.byref(self.context))
+        if result != 0:
+            self._raise_libusb("initialize libusb", result)
+
+        try:
+            raw_handle = self.lib.libusb_open_device_with_vid_pid(
+                self.context, VENDOR_ID, PRODUCT_ID
+            )
+            if not raw_handle:
+                if device_is_present():
+                    raise ControllerAccessError(
+                        "AW-ELC is present but its USB device node is not writable"
+                    )
+                raise AlienLightsError("Alienware AW-ELC controller was not found")
+            self.handle = ctypes.c_void_p(raw_handle)
+
+            active = self.lib.libusb_kernel_driver_active(self.handle, 0)
+            if active < 0:
+                self._raise_libusb("inspect HID driver", active)
+            if active == 1:
+                result = self.lib.libusb_detach_kernel_driver(self.handle, 0)
+                if result != 0:
+                    self._raise_libusb("detach HID driver", result)
+                self.detached = True
+
+            result = self.lib.libusb_claim_interface(self.handle, 0)
+            if result != 0:
+                self._raise_libusb("claim AW-ELC interface", result)
+            self.claimed = True
+            return self
+        except Exception:
+            self.close()
+            raise
+
+    def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.handle:
+            if self.claimed:
+                self.lib.libusb_release_interface(self.handle, 0)
+                self.claimed = False
+            if self.detached:
+                self.lib.libusb_attach_kernel_driver(self.handle, 0)
+                self.detached = False
+            self.lib.libusb_close(self.handle)
+            self.handle = ctypes.c_void_p()
+        if self.context:
+            self.lib.libusb_exit(self.context)
+            self.context = ctypes.c_void_p()
+
+    def transfer(self, payload: bytes, response_delay: float = 0.07) -> bytes:
+        if not 1 <= len(payload) <= REPORT_SIZE:
+            raise AlienLightsError(f"invalid report length: {len(payload)}")
+
+        output = (ctypes.c_ubyte * REPORT_SIZE)()
+        for index, value in enumerate(payload):
+            output[index] = value
+
+        sent = self.lib.libusb_control_transfer(
+            self.handle,
+            0x21,
+            9,
+            0x0202,
+            0,
+            output,
+            REPORT_SIZE,
+            TRANSFER_TIMEOUT_MS,
+        )
+        if sent < 0:
+            self._raise_libusb("send controller report", sent)
+        if sent != REPORT_SIZE:
+            raise AlienLightsError(
+                f"short controller write: {sent} of {REPORT_SIZE} bytes"
+            )
+
+        # AW-ELC is rate-sensitive. OpenRGB also pauses between reports.
+        time.sleep(response_delay)
+
+        response = (ctypes.c_ubyte * REPORT_SIZE)()
+        received = self.lib.libusb_control_transfer(
+            self.handle,
+            0xA1,
+            1,
+            0x0101,
+            0,
+            response,
+            REPORT_SIZE,
+            TRANSFER_TIMEOUT_MS,
+        )
+        if received < 0:
+            self._raise_libusb("receive controller report", received)
+        if received != REPORT_SIZE:
+            raise AlienLightsError(
+                f"short controller read: {received} of {REPORT_SIZE} bytes"
+            )
+        response_bytes = bytes(response)
+        if os.environ.get("ALIEN_LIGHTS_DEBUG"):
+            print(f"tx={bytes(output).hex()} rx={response_bytes.hex()}", file=sys.stderr)
+        return response_bytes
+
+    def report(self, subcommand: int) -> bytes:
+        response = self.transfer(bytes((0x03, 0x20, subcommand)))
+        if response[:3] != bytes((0x03, 0x20, subcommand)):
+            raise AlienLightsError(
+                f"unexpected report response: {response[:8].hex()}"
+            )
+        return response
+
+    def configuration(self) -> tuple[int, int]:
+        response = self.report(0x02)
+        platform_id = (response[3] << 8) | response[4]
+        zone_count = response[5]
+        if not 1 <= zone_count <= 255:
+            raise AlienLightsError(f"invalid zone count reported: {zone_count}")
+        return platform_id, zone_count
+
+    def firmware(self) -> str:
+        response = self.report(0x00)
+        return f"{response[3]}.{response[4]}.{response[5]}"
+
+    def set_brightness_for_zones(self, brightness: int, zone_count: int) -> None:
+        controller_dim = 100 - brightness
+
+        for start in range(0, zone_count, MAX_ZONES_PER_PACKET):
+            zones = list(range(start, min(start + MAX_ZONES_PER_PACKET, zone_count)))
+            payload = bytearray((0x03, 0x26, controller_dim))
+            payload.extend((len(zones) >> 8, len(zones) & 0xFF))
+            payload.extend(zones)
+            response = self.transfer(bytes(payload))
+            if response[:3] != bytes((0x03, 0x26, controller_dim)):
+                raise AlienLightsError(
+                    "controller rejected zones "
+                    f"{zones[0]}-{zones[-1]}: {response[:8].hex()}"
+                )
+
+    def set_brightness(self, brightness: int) -> tuple[int, int]:
+        platform_id, zone_count = self.configuration()
+        self.set_brightness_for_zones(brightness, zone_count)
+
+        return platform_id, zone_count
+
+    def user_animation(self, subcommand: int) -> None:
+        payload = bytes(
+            (
+                0x03,
+                COMMAND_USER_ANIMATION,
+                subcommand >> 8,
+                subcommand & 0xFF,
+                VOLATILE_ANIMATION_SLOT >> 8,
+                VOLATILE_ANIMATION_SLOT & 0xFF,
+                0x00,
+                0x00,
+            )
+        )
+        delay = 1.0 if subcommand == USER_ANIMATION_FINISH_PLAY else 0.07
+        response = self.transfer(payload, response_delay=delay)
+        # Firmware 1.1.11 echoes volatile animation commands verbatim. Older
+        # controllers return a separate status byte, so only validate the
+        # stable preamble, command, and subcommand fields here.
+        if response[:4] != payload[:4]:
+            raise AlienLightsError(
+                f"controller rejected animation command: {response[:8].hex()}"
+            )
+
+    def select_zones(self, zones: list[int]) -> None:
+        if not zones or len(zones) > MAX_ZONES_PER_PACKET:
+            raise AlienLightsError(f"invalid zone selection size: {len(zones)}")
+        payload = bytearray((0x03, COMMAND_SELECT_ZONES, 0x01))
+        payload.extend((len(zones) >> 8, len(zones) & 0xFF))
+        payload.extend(zones)
+        response = self.transfer(bytes(payload))
+        if response[:2] != bytes((0x03, COMMAND_SELECT_ZONES)):
+            raise AlienLightsError(
+                f"controller rejected zone selection: {response[:8].hex()}"
+            )
+
+    def add_actions(self, actions: tuple[Action, ...]) -> None:
+        if not actions:
+            raise AlienLightsError("animation action list cannot be empty")
+        for start in range(0, len(actions), 3):
+            payload = bytearray((0x03, COMMAND_ADD_ACTION))
+            for action in actions[start : start + 3]:
+                if not 0 <= action.duration <= 0xFFFF:
+                    raise AlienLightsError(f"invalid action duration: {action.duration}")
+                if not 0 <= action.tempo <= 0xFFFF:
+                    raise AlienLightsError(f"invalid action tempo: {action.tempo}")
+                payload.extend(
+                    (
+                        action.mode,
+                        action.duration >> 8,
+                        action.duration & 0xFF,
+                        action.tempo >> 8,
+                        action.tempo & 0xFF,
+                        (action.color >> 16) & 0xFF,
+                        (action.color >> 8) & 0xFF,
+                        action.color & 0xFF,
+                    )
+                )
+            response = self.transfer(bytes(payload))
+            if response[:2] != bytes((0x03, COMMAND_ADD_ACTION)):
+                raise AlienLightsError(
+                    f"controller rejected animation action: {response[:8].hex()}"
+                )
+
+    def play_animation(
+        self,
+        sequences: tuple[tuple[Action, ...], ...],
+        brightness: int,
+    ) -> tuple[int, int]:
+        if not sequences:
+            raise AlienLightsError("animation must contain at least one sequence")
+        platform_id, zone_count = self.configuration()
+        phase_count = len(sequences)
+
+        self.user_animation(USER_ANIMATION_NEW)
+        try:
+            for phase, actions in enumerate(sequences):
+                phase_zones = list(range(phase, zone_count, phase_count))
+                for start in range(0, len(phase_zones), MAX_ZONES_PER_PACKET):
+                    zones = phase_zones[start : start + MAX_ZONES_PER_PACKET]
+                    self.select_zones(zones)
+                    self.add_actions(actions)
+            self.user_animation(USER_ANIMATION_FINISH_PLAY)
+            self.set_brightness_for_zones(brightness, zone_count)
+        except Exception:
+            # A partially configured animation should fail dark, not flash forever.
+            try:
+                self.set_brightness_for_zones(0, zone_count)
+            except AlienLightsError:
+                pass
+            raise
+
+        return platform_id, zone_count
+
+
+def brightness_percent(value: str) -> int:
+    try:
+        percent = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("brightness must be an integer") from error
+    if not 0 <= percent <= 100:
+        raise argparse.ArgumentTypeError("brightness must be between 0 and 100")
+    return percent
+
+
+def effect_actions(
+    effect: str,
+    colors: tuple[int, ...],
+    speed: str,
+) -> tuple[tuple[Action, ...], ...]:
+    duration, pulse_tempo = SPEEDS[speed]
+    required_colors = {"breathe": 1, "morph": 2, "pulse": 1, "spectrum": 0, "wave": 0}
+    required = required_colors[effect]
+    if len(colors) != required:
+        noun = "color" if required == 1 else "colors"
+        raise AlienLightsError(f"{effect} requires exactly {required} {noun}")
+
+    if effect == "breathe":
+        return phased_actions("breathe", colors, duration, 1)
+    if effect == "morph":
+        return phased_actions("morph", colors, duration, 1)
+    if effect == "pulse":
+        return phased_actions("pulse", colors, duration, 1, pulse_tempo)
+    phases = 4 if effect == "wave" else 1
+    return phased_actions("morph", SPECTRUM_COLORS, duration, phases)
+
+
+def print_presets() -> None:
+    width = max(len(name) for name in PRESETS)
+    for name, preset in PRESETS.items():
+        print(
+            f"{name:<{width}}  {preset.description} "
+            f"(default {preset.brightness}%)"
+        )
+
+
+def print_colors() -> None:
+    width = max(len(name) for name in NAMED_COLORS)
+    for name, color in NAMED_COLORS.items():
+        print(f"{name:<{width}}  {format_color(color)}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="alien-lights",
+        description="Control Alienware AW-ELC chassis lighting.",
+        epilog="Run 'alien-lights presets' or 'alien-lights colors' to explore.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument(
+        "--no-elevate",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("off", help="turn all chassis lighting off")
+    commands.add_parser("on", help="turn all chassis lighting fully on")
+    dim = commands.add_parser("dim", help="set brightness from 0 to 100 percent")
+    dim.add_argument("percent", type=brightness_percent)
+
+    color = commands.add_parser("color", help="set a named color or RRGGBB value")
+    color.add_argument("color", type=color_value)
+    color.add_argument(
+        "-b",
+        "--brightness",
+        type=brightness_percent,
+        default=50,
+        help="brightness percent (default: 50)",
+    )
+
+    effect = commands.add_parser(
+        "effect",
+        help="run a custom breathe, morph, pulse, spectrum, or wave effect",
+    )
+    effect.add_argument(
+        "effect",
+        choices=("breathe", "morph", "pulse", "spectrum", "wave"),
+    )
+    effect.add_argument(
+        "colors",
+        nargs="*",
+        type=color_value,
+        metavar="COLOR",
+        help="one color for breathe/pulse; two for morph",
+    )
+    effect.add_argument(
+        "-s",
+        "--speed",
+        choices=tuple(SPEEDS),
+        default="medium",
+    )
+    effect.add_argument(
+        "-b",
+        "--brightness",
+        type=brightness_percent,
+        default=50,
+        help="brightness percent (default: 50)",
+    )
+
+    preset = commands.add_parser("preset", help="run one of the curated looks")
+    preset.add_argument("name", choices=tuple(PRESETS))
+    preset.add_argument(
+        "-b",
+        "--brightness",
+        type=brightness_percent,
+        help="override the preset brightness",
+    )
+
+    commands.add_parser("presets", help="list curated looks")
+    commands.add_parser("colors", help="list named colors")
+    commands.add_parser("status", help="show controller identity and capabilities")
+    return parser
+
+
+def run_command(args: argparse.Namespace) -> int:
+    if args.command == "presets":
+        print_presets()
+        return 0
+    if args.command == "colors":
+        print_colors()
+        return 0
+
+    sequences = None
+    brightness = None
+    label = None
+    if args.command == "color":
+        sequences = phased_actions("static", (args.color,), 1, 1)
+        brightness = args.brightness
+        label = f"color {format_color(args.color)}"
+    elif args.command == "effect":
+        sequences = effect_actions(args.effect, tuple(args.colors), args.speed)
+        brightness = args.brightness
+        label = f"{args.effect} effect"
+    elif args.command == "preset":
+        preset = PRESETS[args.name]
+        sequences = preset_actions(preset)
+        brightness = preset.brightness if args.brightness is None else args.brightness
+        label = f"{args.name} preset"
+
+    with AlienFXController() as controller:
+        if args.command == "status":
+            platform_id, zone_count = controller.configuration()
+            firmware = controller.firmware()
+            print("Alienware AW-ELC 187c:0550")
+            print(f"Platform: 0x{platform_id:04x}")
+            print(f"Firmware: {firmware}")
+            print(f"Lighting segments: {zone_count}")
+            print("Current brightness: not readable from this controller")
+            return 0
+
+        if args.command in {"off", "on", "dim"}:
+            if args.command == "off":
+                brightness = 0
+            elif args.command == "on":
+                brightness = 100
+            else:
+                brightness = args.percent
+            platform_id, zone_count = controller.set_brightness(brightness)
+            state = "off" if brightness == 0 else f"{brightness}%"
+            print(
+                f"Alienware lights set to {state} "
+                f"({zone_count} segments, platform 0x{platform_id:04x})."
+            )
+            return 0
+
+        if sequences is None or brightness is None or label is None:
+            raise AlienLightsError(f"unsupported command: {args.command}")
+        platform_id, zone_count = controller.play_animation(sequences, brightness)
+        print(
+            f"Alienware lights set to {label} at {brightness}% "
+            f"({zone_count} segments, platform 0x{platform_id:04x})."
+        )
+        return 0
+
+
+def elevate(original_arguments: list[str]) -> None:
+    pkexec = shutil.which("pkexec")
+    if not pkexec:
+        raise ControllerAccessError(
+            "controller access requires root and pkexec is not installed"
+        )
+    script = os.path.realpath(__file__)
+    os.execv(
+        pkexec,
+        [pkexec, PYTHON, script, "--no-elevate", *original_arguments],
+    )
+
+
+def main() -> int:
+    parser = build_parser()
+    shortcut = SHORTCUT_COMMANDS.get(Path(sys.argv[0]).name, ())
+    arguments = [*shortcut, *sys.argv[1:]]
+    args = parser.parse_args(arguments)
+    try:
+        return run_command(args)
+    except ControllerAccessError as error:
+        if os.geteuid() != 0 and not args.no_elevate:
+            elevate(arguments)
+        print(f"alien-lights: {error}", file=sys.stderr)
+        return 1
+    except AlienLightsError as error:
+        print(f"alien-lights: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

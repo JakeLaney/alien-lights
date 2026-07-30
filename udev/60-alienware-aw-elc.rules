@@ -1,0 +1,2 @@
+# Permit desktop users and members of plugdev to control Alienware AW-ELC.
+SUBSYSTEM=="usb", ATTR{idVendor}=="187c", ATTR{idProduct}=="0550", MODE="0660", GROUP="plugdev", TAG+="uaccess"
